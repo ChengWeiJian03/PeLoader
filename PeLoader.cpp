@@ -3,7 +3,7 @@
 #include<winnt.h>
 #define RVA_TO_VA(base, rva) ((PVOID)((ULONG_PTR)(base) + (ULONG_PTR)(rva)))
 
-bool CopyHeaders(LPWSTR fileData, LPVOID imageBase)
+bool CopyHeaders(LPSTR fileData, LPVOID imageBase)
 {
 	PIMAGE_DOS_HEADER DosHeader = (PIMAGE_DOS_HEADER)fileData;
 	PIMAGE_NT_HEADERS NtHeaders = (PIMAGE_NT_HEADERS)((ULONG_PTR)fileData + DosHeader->e_lfanew);
@@ -11,7 +11,7 @@ bool CopyHeaders(LPWSTR fileData, LPVOID imageBase)
 	return true;
 }
 
-void CopySections(LPWSTR fileData, LPVOID imageBase)
+void CopySections(LPSTR fileData, LPVOID imageBase)
 {
 	PIMAGE_DOS_HEADER DosHeader = (PIMAGE_DOS_HEADER)fileData;
 	PIMAGE_NT_HEADERS NtHeaders = (PIMAGE_NT_HEADERS)((ULONG_PTR)fileData + DosHeader->e_lfanew);
@@ -27,7 +27,7 @@ void CopySections(LPWSTR fileData, LPVOID imageBase)
 	}
 
 }
-bool FixIAT(LPWSTR fileData, LPVOID imageBase)
+bool FixIAT(LPSTR fileData, LPVOID imageBase)
 {
 	PIMAGE_DOS_HEADER DosHeader = (PIMAGE_DOS_HEADER)fileData;
 	PIMAGE_NT_HEADERS NtHeaders = (PIMAGE_NT_HEADERS)((ULONG_PTR)fileData + DosHeader->e_lfanew);
@@ -50,9 +50,9 @@ bool FixIAT(LPWSTR fileData, LPVOID imageBase)
 		{
 			if (OrigThunk->u1.Ordinal & IMAGE_ORDINAL_FLAG)  // Ordinal导入 (高位标记)
 			{
-				// 提取Ordinal低16位，作为字符串传GetProcAddress (隐式MAKEINTRESOURCE)
+				// // 提取Ordinal低16位，用MAKEINTRESOURCE传GetProcAddress（API内部区分序数），就是提取函数序号
 				LPCSTR funcName = (LPCSTR)(OrigThunk->u1.Ordinal & 0xFFFF);
-				Thunk->u1.Function = (ULONG_PTR)GetProcAddress(hDll, funcName);  // 正确！GetProcAddress支持ordinal
+				Thunk->u1.Function = (ULONG_PTR)GetProcAddress(hDll, funcName);  
 			}
 			else  // 名称导入
 			{
@@ -74,24 +74,34 @@ bool FixIAT(LPWSTR fileData, LPVOID imageBase)
 
 BOOL PerformRelocations(LPVOID imageBase)
 {
+	//重定位需要什么 1. 需要修正的地址 2. 建议的加载基址 3. 实际加载的基址
+	// 
+	// 需要修正的地址在重定位表中即IMAGE_BASE_RELOCATION结构体中的TypeOffset的低12位中，建议的加载基址在NT头的Optional Header中的ImageBase字段，实际加载的基址就是imageBase参数
+
+	//一个 PE文件只有一个 重定位表，但这个单一表内部确实是多个块的链式结构，每个块又包含多个重定位项
+	
 	PIMAGE_DOS_HEADER DosHeader = (PIMAGE_DOS_HEADER)imageBase;
 	PIMAGE_NT_HEADERS NtHeaders = (PIMAGE_NT_HEADERS)((ULONG_PTR)imageBase + DosHeader->e_lfanew);
 	ULONG_PTR delta = (ULONG_PTR)imageBase - NtHeaders->OptionalHeader.ImageBase;
 	if (delta == 0) return TRUE;  // 无需重定位
 
-	PIMAGE_DATA_DIRECTORY RelocDir = &NtHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+	PIMAGE_DATA_DIRECTORY RelocDir = &NtHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC]; //重定位表
 	if (RelocDir->VirtualAddress == 0) return TRUE;  // 无重定位表
 
-	PIMAGE_BASE_RELOCATION RelocBlock = (PIMAGE_BASE_RELOCATION)((ULONG_PTR)imageBase + RelocDir->VirtualAddress);
+	//_IMAGE_DATA_DIRECTORY里面的VirtualAddress是当前重定位表的RVA，因此通过RVA加上imageBase就能得到重定位表的VA
+	PIMAGE_BASE_RELOCATION RelocBlock = (PIMAGE_BASE_RELOCATION)((ULONG_PTR)imageBase + RelocDir->VirtualAddress);//第一个重定位块
+
 	while (RelocBlock->VirtualAddress != 0)
 	{
-		DWORD entryCount = (RelocBlock->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
-		PWORD relocData = (PWORD)((PBYTE)RelocBlock + sizeof(IMAGE_BASE_RELOCATION));
+		DWORD entryCount = (RelocBlock->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD); //计算当前重定位块中 重定位条目的个数，整个块的字节大小减去头部大小，再除以每个条目大小
+		
+		// 我当前的编译器中IMAGE_BASE_RELOCATION的TypeOffset被注释掉了，因此在计算relocData的时候不能直接使用RelocBlock->TypeOffset，而是需要通过计算得到
+		PWORD relocData = (PWORD)((PBYTE)RelocBlock + sizeof(IMAGE_BASE_RELOCATION)); //当前重定位表的地址加上头的大小就是 重定位条目数组的起始地址
 
 		for (DWORD i = 0; i < entryCount; i++)
 		{
-			WORD type = relocData[i] >> 12;
-			WORD offset = relocData[i] & 0xFFF;
+			WORD type = relocData[i] >> 12; //高4位是类型
+			WORD offset = relocData[i] & 0xFFF; //低12位是偏移
 
 			if (type == IMAGE_REL_BASED_ABSOLUTE) continue;  // 跳过
 
@@ -111,7 +121,7 @@ BOOL PerformRelocations(LPVOID imageBase)
 }
 
 
-LPVOID AllocMemery(LPWSTR fileData)
+LPVOID AllocMemery(LPSTR fileData)
 {
 	//根据NT Headers->Optional Header->Size of image 来决定申请多大的内存
 	PIMAGE_DOS_HEADER DosHeader = (PIMAGE_DOS_HEADER)fileData;
@@ -132,7 +142,8 @@ int main()
 	if (hFile)
 	{
 		DWORD dwFileSize = GetFileSize(hFile, NULL);
-		LPWSTR fileData = new WCHAR[dwFileSize];
+		LPSTR fileData = new CHAR[dwFileSize];
+		
 		if (fileData)
 		{
 			RtlZeroMemory(fileData, dwFileSize);
